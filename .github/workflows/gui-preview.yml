@@ -1,4 +1,5 @@
-name: Windows Server 2025 TigerVNC + Pinggy
+
+name: Windows Server 2025 - VNC + Pinggy
 
 on:
   workflow_dispatch:
@@ -7,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  vnc-pinggy:
+  windows-vnc:
     runs-on: windows-2025
     timeout-minutes: 30
 
@@ -20,48 +21,154 @@ jobs:
           Write-Host "Version: $($os.Version)"
           Write-Host "Build: $($os.BuildNumber)"
           Write-Host "Architecture: $($os.OSArchitecture)"
-          Write-Host "Session: $env:SESSIONNAME"
 
-      - name: Open Windows applications
+      - name: Prepare Windows desktop
         shell: pwsh
         run: |
           $note = Join-Path $env:RUNNER_TEMP "hello.txt"
-          Set-Content $note @"
+
+          @"
           HELLO FROM WINDOWS SERVER 2025!
 
-          TigerVNC + Pinggy session test.
-          "@
+          VNC + Pinggy session.
+          "@ | Set-Content $note
+
           Start-Process explorer.exe
           Start-Process notepad.exe -ArgumentList "`"$note`""
-          Start-Sleep -Seconds 3
 
-      - name: Download and verify TigerVNC binary
+          Start-Sleep 3
+
+      - name: Download TigerVNC
         shell: pwsh
         run: |
-          $workDir = Join-Path $env:RUNNER_TEMP "tigervnc"
-          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+          $ErrorActionPreference = "Stop"
 
-          # TigerVNC Windows releases are hosted on SourceForge (e.g. stable/1.16.2/vncviewer64-1.16.2.exe)
-          $downloadUrl = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/vncviewer64-1.16.2.exe/download"
-          $exePath = Join-Path $workDir "vncviewer64.exe"
+          $dir = "$env:RUNNER_TEMP\tigervnc"
+          New-Item -ItemType Directory -Force $dir | Out-Null
 
-          Invoke-WebRequest -Uri $downloadUrl -OutFile $exePath -Headers @{ "User-Agent" = "Mozilla/5.0" }
+          $url = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/tigervnc64-1.16.2.exe/download"
+          $file = "$dir\tigervnc.exe"
 
-          # Verify PE/MZ header so HTML 404/redirect pages are caught immediately
-          $bytes = [System.IO.File]::ReadAllBytes($exePath)
-          $header = [System.Text.Encoding]::ASCII.GetString($bytes[0..1])
-          Write-Host "File size: $($bytes.Length) bytes | Header: $header"
-          if ($header -ne "MZ") {
-            throw "Downloaded file is not a valid Windows executable (got '$header'). Check SourceForge folder URL."
+          curl.exe -L --fail --retry 3 `
+            -A "Mozilla/5.0" `
+            -o "$file" "$url"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "TigerVNC download failed."
           }
 
-      - name: Check port 5900 listener
-        shell: pwsh
-        run: |
-          Get-NetTCPConnection -LocalPort 5900 -ErrorAction SilentlyContinue | Format-Table -AutoSize
+          $bytes = [IO.File]::ReadAllBytes($file)
 
-      - name: Start Pinggy tunnel and print endpoint
+          if ($bytes.Length -lt 1000000 -or
+              [Text.Encoding]::ASCII.GetString($bytes[0..1]) -ne "MZ") {
+            throw "Invalid Windows installer."
+          }
+
+          Write-Host "Installer downloaded: $((Get-Item $file).Length) bytes"
+
+          "VNC_INSTALLER=$file" >> $env:GITHUB_ENV
+
+      - name: Install TigerVNC
         shell: pwsh
         run: |
-          Write-Host "Starting Pinggy tunnel to 127.0.0.1:5900..."
-          ssh -tt -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:127.0.0.1:5900 tcp@free.pinggy.io
+          $ErrorActionPreference = "Stop"
+
+          $p = Start-Process $env:VNC_INSTALLER `
+            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" `
+            -Wait -PassThru
+
+          if ($p.ExitCode -notin @(0,3010)) {
+            throw "Installation failed: $($p.ExitCode)"
+          }
+
+          $candidates = @(
+            "$env:ProgramFiles\TigerVNC\winvnc.exe",
+            "${env:ProgramFiles(x86)}\TigerVNC\winvnc.exe"
+          )
+
+          $server = $candidates | Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+
+          if (!$server) {
+            throw "No Windows VNC server executable found. This package may only contain the viewer."
+          }
+
+          "VNC_SERVER=$server" >> $env:GITHUB_ENV
+
+          Write-Host "VNC server: $server"
+
+      - name: Configure VNC authentication
+        shell: pwsh
+        env:
+          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) {
+            throw "Missing VNC_PASSWORD repository secret."
+          }
+
+          $config = Join-Path $env:APPDATA "TigerVNC"
+          New-Item -ItemType Directory -Force $config | Out-Null
+
+          $passwordFile = Join-Path $config "passwd"
+
+          # TigerVNC vncpasswd encrypts the password in its native format.
+          $vncpasswd = Join-Path (Split-Path $env:VNC_SERVER) "vncpasswd.exe"
+
+          if (!(Test-Path $vncpasswd)) {
+            throw "TigerVNC vncpasswd utility not found."
+          }
+
+          $env:VNC_PASSWORD_FILE = $passwordFile
+
+          $env:VNC_PASSWORD |
+            & $vncpasswd -f |
+            Set-Content -Encoding Byte $passwordFile
+
+          Remove-Item Env:VNC_PASSWORD -ErrorAction SilentlyContinue
+
+          if (!(Test-Path $passwordFile)) {
+            throw "VNC password configuration failed."
+          }
+
+      - name: Start VNC server
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          # Run in the current interactive session.
+          $process = Start-Process `
+            -FilePath $env:VNC_SERVER `
+            -ArgumentList "-localhost no -rfbport 5900 -SecurityTypes VncAuth -PasswordFile `"$env:APPDATA\TigerVNC\passwd`"" `
+            -PassThru
+
+          Start-Sleep -Seconds 5
+
+          if ($process.HasExited) {
+            throw "VNC server exited unexpectedly."
+          }
+
+          $listener = Get-NetTCPConnection `
+            -LocalPort 5900 `
+            -State Listen `
+            -ErrorAction SilentlyContinue
+
+          if (!$listener) {
+            throw "VNC server is not listening on port 5900."
+          }
+
+          Write-Host "VNC server started."
+
+      - name: Start Pinggy tunnel
+        shell: pwsh
+        run: |
+          Write-Host "Starting Pinggy..."
+          Write-Host "Forwarding VNC port 5900"
+
+          ssh -tt -p 443 `
+            -o StrictHostKeyChecking=no `
+            -o UserKnownHostsFile=/dev/null `
+            -o ServerAliveInterval=30 `
+            -R0:127.0.0.1:5900 `
+            tcp@free.pinggy.io
