@@ -1,5 +1,5 @@
 
-name: Windows Server 2025 - VNC + Pinggy
+name: Windows Server 2025 RDP
 
 on:
   workflow_dispatch:
@@ -8,167 +8,123 @@ permissions:
   contents: read
 
 jobs:
-  windows-vnc:
+  windows-rdp:
     runs-on: windows-2025
     timeout-minutes: 30
 
     steps:
-      - name: Identify Windows Server
-        shell: pwsh
-        run: |
-          $os = Get-CimInstance Win32_OperatingSystem
-          Write-Host "OS: $($os.Caption)"
-          Write-Host "Version: $($os.Version)"
-          Write-Host "Build: $($os.BuildNumber)"
-          Write-Host "Architecture: $($os.OSArchitecture)"
-
-      - name: Prepare Windows desktop
-        shell: pwsh
-        run: |
-          $note = Join-Path $env:RUNNER_TEMP "hello.txt"
-
-          @"
-          HELLO FROM WINDOWS SERVER 2025!
-
-          VNC + Pinggy session.
-          "@ | Set-Content $note
-
-          Start-Process explorer.exe
-          Start-Process notepad.exe -ArgumentList "`"$note`""
-
-          Start-Sleep 3
-
-      - name: Download TigerVNC
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $dir = "$env:RUNNER_TEMP\tigervnc"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-
-          $url = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/tigervnc64-1.16.2.exe/download"
-          $file = "$dir\tigervnc.exe"
-
-          curl.exe -L --fail --retry 3 `
-            -A "Mozilla/5.0" `
-            -o "$file" "$url"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "TigerVNC download failed."
-          }
-
-          $bytes = [IO.File]::ReadAllBytes($file)
-
-          if ($bytes.Length -lt 1000000 -or
-              [Text.Encoding]::ASCII.GetString($bytes[0..1]) -ne "MZ") {
-            throw "Invalid Windows installer."
-          }
-
-          Write-Host "Installer downloaded: $((Get-Item $file).Length) bytes"
-
-          "VNC_INSTALLER=$file" >> $env:GITHUB_ENV
-
-      - name: Install TigerVNC
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $p = Start-Process $env:VNC_INSTALLER `
-            -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" `
-            -Wait -PassThru
-
-          if ($p.ExitCode -notin @(0,3010)) {
-            throw "Installation failed: $($p.ExitCode)"
-          }
-
-          $candidates = @(
-            "$env:ProgramFiles\TigerVNC\winvnc.exe",
-            "${env:ProgramFiles(x86)}\TigerVNC\winvnc.exe"
-          )
-
-          $server = $candidates | Where-Object { Test-Path $_ } |
-            Select-Object -First 1
-
-          if (!$server) {
-            throw "No Windows VNC server executable found. This package may only contain the viewer."
-          }
-
-          "VNC_SERVER=$server" >> $env:GITHUB_ENV
-
-          Write-Host "VNC server: $server"
-
-      - name: Configure VNC authentication
+      - name: Configure Windows RDP
         shell: pwsh
         env:
-          VNC_PASSWORD: ${{ secrets.VNC_PASSWORD }}
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
 
-          if ([string]::IsNullOrWhiteSpace($env:VNC_PASSWORD)) {
-            throw "Missing VNC_PASSWORD repository secret."
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw "Add RDP_PASSWORD to GitHub repository secrets."
           }
 
-          $config = Join-Path $env:APPDATA "TigerVNC"
-          New-Item -ItemType Directory -Force $config | Out-Null
-
-          $passwordFile = Join-Path $config "passwd"
-
-          # TigerVNC vncpasswd encrypts the password in its native format.
-          $vncpasswd = Join-Path (Split-Path $env:VNC_SERVER) "vncpasswd.exe"
-
-          if (!(Test-Path $vncpasswd)) {
-            throw "TigerVNC vncpasswd utility not found."
+          if ($env:RDP_PASSWORD.Length -lt 12) {
+            throw "Use a password of at least 12 characters."
           }
 
-          $env:VNC_PASSWORD_FILE = $passwordFile
+          # Create a dedicated local account
+          $username = "RemoteUser"
+          $securePassword = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
 
-          $env:VNC_PASSWORD |
-            & $vncpasswd -f |
-            Set-Content -Encoding Byte $passwordFile
-
-          Remove-Item Env:VNC_PASSWORD -ErrorAction SilentlyContinue
-
-          if (!(Test-Path $passwordFile)) {
-            throw "VNC password configuration failed."
+          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $username -Password $securePassword
+          } else {
+            New-LocalUser `
+              -Name $username `
+              -Password $securePassword `
+              -PasswordNeverExpires `
+              -AccountNeverExpires
           }
 
-      - name: Start VNC server
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
+
+          Remove-Item Env:RDP_PASSWORD
+
+          # Enable Remote Desktop
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" `
+            -Name "fDenyTSConnections" `
+            -Value 0
+
+          # Enable NLA
+          Set-ItemProperty `
+            -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" `
+            -Name "UserAuthentication" `
+            -Value 1
+
+          # Enable firewall rules
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+          # Start RDP service
+          Set-Service -Name TermService -StartupType Automatic
+          Start-Service -Name TermService
+
+          Write-Host "RDP configuration completed."
+
+      - name: Verify RDP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          # Run in the current interactive session.
-          $process = Start-Process `
-            -FilePath $env:VNC_SERVER `
-            -ArgumentList "-localhost no -rfbport 5900 -SecurityTypes VncAuth -PasswordFile `"$env:APPDATA\TigerVNC\passwd`"" `
-            -PassThru
+          $ready = $false
 
-          Start-Sleep -Seconds 5
+          for ($i = 0; $i -lt 20; $i++) {
+            Start-Sleep -Seconds 2
 
-          if ($process.HasExited) {
-            throw "VNC server exited unexpectedly."
+            $listener = Get-NetTCPConnection `
+              -LocalPort 3389 `
+              -State Listen `
+              -ErrorAction SilentlyContinue
+
+            if ($listener) {
+              $ready = $true
+              break
+            }
           }
 
-          $listener = Get-NetTCPConnection `
-            -LocalPort 5900 `
-            -State Listen `
-            -ErrorAction SilentlyContinue
-
-          if (!$listener) {
-            throw "VNC server is not listening on port 5900."
+          if (!$ready) {
+            throw "RDP is not listening on port 3389."
           }
 
-          Write-Host "VNC server started."
+          Write-Host "RDP is listening on port 3389."
 
-      - name: Start Pinggy tunnel
+      - name: Install OpenSSH if needed
         shell: pwsh
         run: |
-          Write-Host "Starting Pinggy..."
-          Write-Host "Forwarding VNC port 5900"
+          $ErrorActionPreference = "Stop"
 
-          ssh -tt -p 443 `
+          if (!(Get-Command ssh.exe -ErrorAction SilentlyContinue)) {
+            Add-WindowsCapability `
+              -Online `
+              -Name OpenSSH.Client~~~~0.0.1.0
+          }
+
+          ssh.exe -V
+
+      - name: Start Pinggy RDP tunnel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "Starting RDP tunnel..."
+          Write-Host "Local RDP port: 3389"
+          Write-Host "Keep this workflow running."
+
+          ssh.exe -tt `
+            -p 443 `
             -o StrictHostKeyChecking=no `
-            -o UserKnownHostsFile=/dev/null `
+            -o UserKnownHostsFile=NUL `
+            -o ExitOnForwardFailure=yes `
             -o ServerAliveInterval=30 `
-            -R0:127.0.0.1:5900 `
+            -R0:127.0.0.1:3389 `
             tcp@free.pinggy.io
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Pinggy tunnel failed: $LASTEXITCODE"
+          }
