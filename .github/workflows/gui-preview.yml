@@ -1,4 +1,4 @@
-name: Windows Server 2025 VNC via Pinggy
+name: Windows Server 2025 TigerVNC + Pinggy
 
 on:
   workflow_dispatch:
@@ -29,19 +29,48 @@ jobs:
           Set-Content $note @"
           HELLO FROM WINDOWS SERVER 2025!
 
-          VNC + Pinggy tunnel session.
+          TigerVNC + Pinggy session test.
           "@
           Start-Process explorer.exe
           Start-Process notepad.exe -ArgumentList "`"$note`""
           Start-Sleep -Seconds 3
 
-      - name: Check local VNC listener on port 5900
+      - name: Download and install TigerVNC Server
         shell: pwsh
         run: |
+          $workDir = Join-Path $env:RUNNER_TEMP "tigervnc"
+          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+
+          # Update version tag if needed; look for the "-winvnc-" 64-bit installer on TigerVNC GitHub releases
+          $installerUrl = "https://github.com/TigerVNC/tigervnc/releases/download/v1.14.0/tigervnc64-winvnc-1.14.0.exe"
+          $installerPath = Join-Path $workDir "tigervnc-winvnc.exe"
+
+          Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+
+          # Run installer; if a modal dialog appears in non-interactive CI, it may wait or fail
+          Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT /NORESTART" -Wait -ErrorAction SilentlyContinue
+
+          Get-ChildItem "C:\Program Files" -Filter "*TigerVNC*" -ErrorAction SilentlyContinue | Format-Table -AutoSize
+
+      - name: Start winvnc4.exe and check port 5900
+        shell: pwsh
+        run: |
+          $vncExe = "C:\Program Files\TigerVNC Server\winvnc4.exe"
+          if (-not (Test-Path $vncExe)) {
+            $vncExe = "C:\Program Files\TigerVNC\winvnc4.exe"
+          }
+
+          if (Test-Path $vncExe) {
+            Start-Process -FilePath $vncExe
+            Start-Sleep -Seconds 3
+          } else {
+            Write-Host "winvnc4.exe not found after install."
+          }
+
           Get-NetTCPConnection -LocalPort 5900 -ErrorAction SilentlyContinue | Format-Table -AutoSize
 
       - name: Start Pinggy tunnel and print endpoint
         shell: pwsh
         run: |
           Write-Host "Starting Pinggy tunnel to 127.0.0.1:5900..."
-          ssh -T -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:127.0.0.1:5900 tcp@free.pinggy.io
+          ssh -tt -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:127.0.0.1:5900 tcp@free.pinggy.io
