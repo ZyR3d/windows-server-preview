@@ -35,38 +35,29 @@ jobs:
           Start-Process notepad.exe -ArgumentList "`"$note`""
           Start-Sleep -Seconds 3
 
-      - name: Download and install TigerVNC Server
+      - name: Download and verify TigerVNC binary
         shell: pwsh
         run: |
           $workDir = Join-Path $env:RUNNER_TEMP "tigervnc"
           New-Item -ItemType Directory -Path $workDir -Force | Out-Null
 
-          # Update version tag if needed; look for the "-winvnc-" 64-bit installer on TigerVNC GitHub releases
-          $installerUrl = "https://github.com/TigerVNC/tigervnc/releases/download/v1.14.0/tigervnc64-winvnc-1.14.0.exe"
-          $installerPath = Join-Path $workDir "tigervnc-winvnc.exe"
+          # TigerVNC Windows releases are hosted on SourceForge (e.g. stable/1.16.2/vncviewer64-1.16.2.exe)
+          $downloadUrl = "https://sourceforge.net/projects/tigervnc/files/stable/1.16.2/vncviewer64-1.16.2.exe/download"
+          $exePath = Join-Path $workDir "vncviewer64.exe"
 
-          Invoke-WebRequest -Uri $installerUrl -OutFile $installerPath
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $exePath -Headers @{ "User-Agent" = "Mozilla/5.0" }
 
-          # Run installer; if a modal dialog appears in non-interactive CI, it may wait or fail
-          Start-Process -FilePath $installerPath -ArgumentList "/VERYSILENT /NORESTART" -Wait -ErrorAction SilentlyContinue
+          # Verify PE/MZ header so HTML 404/redirect pages are caught immediately
+          $bytes = [System.IO.File]::ReadAllBytes($exePath)
+          $header = [System.Text.Encoding]::ASCII.GetString($bytes[0..1])
+          Write-Host "File size: $($bytes.Length) bytes | Header: $header"
+          if ($header -ne "MZ") {
+            throw "Downloaded file is not a valid Windows executable (got '$header'). Check SourceForge folder URL."
+          }
 
-          Get-ChildItem "C:\Program Files" -Filter "*TigerVNC*" -ErrorAction SilentlyContinue | Format-Table -AutoSize
-
-      - name: Start winvnc4.exe and check port 5900
+      - name: Check port 5900 listener
         shell: pwsh
         run: |
-          $vncExe = "C:\Program Files\TigerVNC Server\winvnc4.exe"
-          if (-not (Test-Path $vncExe)) {
-            $vncExe = "C:\Program Files\TigerVNC\winvnc4.exe"
-          }
-
-          if (Test-Path $vncExe) {
-            Start-Process -FilePath $vncExe
-            Start-Sleep -Seconds 3
-          } else {
-            Write-Host "winvnc4.exe not found after install."
-          }
-
           Get-NetTCPConnection -LocalPort 5900 -ErrorAction SilentlyContinue | Format-Table -AutoSize
 
       - name: Start Pinggy tunnel and print endpoint
