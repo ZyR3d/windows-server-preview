@@ -1,0 +1,111 @@
+
+name: Windows Server 2025 - Tailscale RDP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-rdp:
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Configure Windows RDP
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD) -or $env:RDP_PASSWORD.Length -lt 12) {
+            throw "RDP_PASSWORD must be at least 12 characters."
+          }
+
+          $password = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $username = "RemoteUser"
+
+          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $username -Password $password
+          } else {
+            New-LocalUser -Name $username -Password $password -PasswordNeverExpires
+          }
+
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
+
+          Remove-Item Env:RDP_PASSWORD
+
+          Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server" -Name fDenyTSConnections -Value 0
+          Set-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1
+
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          Set-Service TermService -StartupType Automatic
+          Start-Service TermService
+
+          Write-Host "RDP configured."
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
+          use-cache: "true"
+
+      - name: Get Tailscale IP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          tailscale status
+
+          $ip = (tailscale ip -4).Trim()
+          if (!$ip) {
+            throw "Could not obtain Tailscale IP."
+          }
+
+          "TAILSCALE_IP=$ip" >> $env:GITHUB_ENV
+
+          Write-Host "================================"
+          Write-Host "WINDOWS SERVER 2025 IS ONLINE"
+          Write-Host "================================"
+          Write-Host "Tailscale IP: $ip"
+          Write-Host "Username: RemoteUser"
+          Write-Host "RDP Port: 3389"
+
+      - name: Verify RDP listener
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ready = $false
+
+          for ($i = 0; $i -lt 30; $i++) {
+            $listener = Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue
+            if ($listener) {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Seconds 2
+          }
+
+          if (!$ready) {
+            throw "RDP listener did not start."
+          }
+
+          Write-Host "RDP LISTENER READY."
+
+      - name: Keep server alive
+        shell: pwsh
+        run: |
+          Write-Host "Connect using Windows Remote Desktop."
+          Write-Host "Address: $env:TAILSCALE_IP`:3389"
+          Write-Host "Username: RemoteUser"
+
+          while ($true) {
+            Start-Sleep -Seconds 20
+
+            if (!(Get-NetTCPConnection -LocalPort 3389 -State Listen -ErrorAction SilentlyContinue)) {
+              throw "RDP listener stopped."
+            }
+
+            Write-Host "RDP active - $(Get-Date)"
+          }
