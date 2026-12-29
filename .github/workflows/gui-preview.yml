@@ -35,20 +35,13 @@ jobs:
           Start-Process notepad.exe -ArgumentList "`"$note`""
           Start-Sleep -Seconds 3
 
-      - name: Download TigerVNC tools
+      - name: Check local VNC listener on port 5900
         shell: pwsh
         run: |
-          $vncDir = Join-Path $env:RUNNER_TEMP "tigervnc"
-          New-Item -ItemType Directory -Path $vncDir -Force | Out-Null
-          # Verify exact Windows installer filename/URL on github.com/TigerVNC/tigervnc/releases
-          Write-Host "Prepare TigerVNC binary/installer in $vncDir before starting VNC service."
+          Get-NetTCPConnection -LocalPort 5900 -ErrorAction SilentlyContinue | Format-Table -AutoSize
 
-      - name: Start Pinggy tunnel for VNC port 5900
+      - name: Start Pinggy tunnel and print endpoint
         shell: pwsh
         run: |
-          # Creates a TCP tunnel forwarding Pinggy's assigned port to local VNC port 5900
-          # Replace free.pinggy.io with your token + pro.pinggy.io if using a Pinggy token
-          ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:localhost:5900 tcp@free.pinggy.io &
-          Start-Sleep -Seconds 5
-          Write-Host "Check Pinggy output/dashboard for the assigned tcp:// host:port, then connect with a VNC viewer."
-          Start-Sleep -Seconds 900
+          Write-Host "Starting Pinggy tunnel to 127.0.0.1:5900..."
+          ssh -T -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:127.0.0.1:5900 tcp@free.pinggy.io
