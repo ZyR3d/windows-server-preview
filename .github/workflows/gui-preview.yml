@@ -1,5 +1,4 @@
-
-name: Windows Server 2025 GUI Preview
+name: Windows Server 2025 VNC via Pinggy
 
 on:
   workflow_dispatch:
@@ -8,9 +7,9 @@ permissions:
   contents: read
 
 jobs:
-  desktop-preview:
+  vnc-pinggy:
     runs-on: windows-2025
-    timeout-minutes: 5
+    timeout-minutes: 30
 
     steps:
       - name: Identify Windows Server
@@ -23,76 +22,33 @@ jobs:
           Write-Host "Architecture: $($os.OSArchitecture)"
           Write-Host "Session: $env:SESSIONNAME"
 
-          Get-CimInstance Win32_VideoController |
-            Select-Object Name, DriverVersion |
-            Format-Table -AutoSize
-
       - name: Open Windows applications
         shell: pwsh
         run: |
           $note = Join-Path $env:RUNNER_TEMP "hello.txt"
-
           Set-Content $note @"
           HELLO FROM WINDOWS SERVER 2025!
 
-          This is running on a GitHub-hosted Windows runner.
+          VNC + Pinggy tunnel session.
           "@
-
           Start-Process explorer.exe
           Start-Process notepad.exe -ArgumentList "`"$note`""
+          Start-Sleep -Seconds 3
 
-          Start-Sleep -Seconds 5
-
-      - name: Capture desktop screenshot
+      - name: Download TigerVNC tools
         shell: pwsh
         run: |
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type -AssemblyName System.Drawing
+          $vncDir = Join-Path $env:RUNNER_TEMP "tigervnc"
+          New-Item -ItemType Directory -Path $vncDir -Force | Out-Null
+          # Verify exact Windows installer filename/URL on github.com/TigerVNC/tigervnc/releases
+          Write-Host "Prepare TigerVNC binary/installer in $vncDir before starting VNC service."
 
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-
-          if ($null -eq $screen) {
-            throw "No accessible display found."
-          }
-
-          $bounds = $screen.Bounds
-          Write-Host "Display: $($bounds.Width)x$($bounds.Height)"
-
-          $bitmap = [System.Drawing.Bitmap]::new(
-            $bounds.Width,
-            $bounds.Height
-          )
-
-          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-
-          try {
-            $graphics.CopyFromScreen(
-              $bounds.Left,
-              $bounds.Top,
-              0,
-              0,
-              $bounds.Size
-            )
-
-            $output = Join-Path $env:RUNNER_TEMP "windows-server-2025.png"
-
-            $bitmap.Save(
-              $output,
-              [System.Drawing.Imaging.ImageFormat]::Png
-            )
-
-            Write-Host "Screenshot saved: $output"
-          }
-          finally {
-            $graphics.Dispose()
-            $bitmap.Dispose()
-          }
-
-      - name: Upload desktop preview
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: windows-server-2025-desktop
-          path: ${{ runner.temp }}\windows-server-2025.png
-          if-no-files-found: warn
-          retention-days: 1
+      - name: Start Pinggy tunnel for VNC port 5900
+        shell: pwsh
+        run: |
+          # Creates a TCP tunnel forwarding Pinggy's assigned port to local VNC port 5900
+          # Replace free.pinggy.io with your token + pro.pinggy.io if using a Pinggy token
+          ssh -p 443 -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R0:localhost:5900 tcp@free.pinggy.io &
+          Start-Sleep -Seconds 5
+          Write-Host "Check Pinggy output/dashboard for the assigned tcp:// host:port, then connect with a VNC viewer."
+          Start-Sleep -Seconds 900
